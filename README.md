@@ -255,6 +255,9 @@ I:\Projects\Gemini-Enterprise-Bridge\
 2. **网页改版导致找不到输入框或回复容器**：
    - 在 Gemini Enterprise 页面点击扩展弹窗中的 **检测页面元素** 查看自动识别结果；
    - 若企业定制版更换了标签名，可在弹窗 **高级：自定义 Shadow DOM 选择器** 中填入对应的 CSS 选择器（驱动会自动穿透所有层级的 Shadow Root 查找该选择器），无需修改代码即可热更新。
+3. **日志出现 `POST /mcp` 404（本地端口冲突）**：
+   - 本网关仅提供 OpenAI 兼容 HTTP API（`/v1/*`），不提供 HTTP `/mcp` 端点（内置 `imagegen_mcp.py` 为 stdio 模式）；网关会保持返回 `404`（避免误接其他 MCP 服务并触发错误工具列表或 OAuth 探测），并在 60 秒窗口内折叠重复告警。
+   - 若看到此类提示，通常表示本机有其他项目的 `.mcp.json` / `.vscode/mcp.json`（如 `unreal-mcp` 等）也将 HTTP MCP 地址配置成了 `http://127.0.0.1:8000/mcp`；将对方 MCP 服务改为其他端口，或在 `.env` 中修改 `BRIDGE_PORT` 即可彻底消除冲突。
 
 ## Codex Responses 接入、多模态增强与稳定性加固
 

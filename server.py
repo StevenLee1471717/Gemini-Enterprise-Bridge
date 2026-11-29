@@ -261,6 +261,12 @@ def create_app(
     )
     _inflight_compaction_resets: set[tuple[str, int]] = set()
     _bg_tasks: set[asyncio.Task[Any]] = set()
+    _mcp_probe_state: Dict[str, Any] = {
+        "total": 0,
+        "suppressed": 0,
+        "last_warn_ts": 0.0,
+        "warn_interval_s": 60.0,
+    }
     context_diagnostics: Dict[str, Any] = {}
     diagnostic_request: Optional[ChatCompletionRequest] = None
 
@@ -895,13 +901,22 @@ def create_app(
         if request.headers.get("access-control-request-private-network") == "true":
             response.headers["Access-Control-Allow-Private-Network"] = "true"
         if response.status_code >= 400:
-            logger.warning(
-                "HTTP <- %s %s status=%d duration=%dms",
-                request.method,
-                path,
-                response.status_code,
-                dur_ms,
-            )
+            if getattr(request.state, "suppress_http_4xx_warning", False):
+                logger.debug(
+                    "HTTP <- %s %s status=%d duration=%dms",
+                    request.method,
+                    path,
+                    response.status_code,
+                    dur_ms,
+                )
+            else:
+                logger.warning(
+                    "HTTP <- %s %s status=%d duration=%dms",
+                    request.method,
+                    path,
+                    response.status_code,
+                    dur_ms,
+                )
         elif not is_noisy_poll:
             logger.debug(
                 "HTTP <- %s %s status=%d duration=%dms",
@@ -1025,6 +1040,68 @@ def create_app(
             "backend_mode": cfg.backend_mode,
             "log_level": LOG_MANAGER.current_level,
         }
+
+    @app.api_route("/mcp", methods=["GET", "POST", "DELETE", "HEAD"], include_in_schema=False)
+    @app.api_route("/mcp/", methods=["GET", "POST", "DELETE", "HEAD"], include_in_schema=False)
+    async def unsupported_http_mcp_probe(http_request: Request) -> Response:
+        """Keep HTTP /mcp as 404 (never impersonate another MCP server) with clear port-conflict diagnostics."""
+        http_request.state.suppress_http_4xx_warning = True
+        is_local = is_direct_local_connection(http_request)
+        now = time.monotonic()
+        _mcp_probe_state["total"] += 1
+        total_hits = int(_mcp_probe_state["total"])
+        last_warn_ts = float(_mcp_probe_state["last_warn_ts"])
+        warn_interval_s = float(_mcp_probe_state["warn_interval_s"])
+        if last_warn_ts == 0.0 or (now - last_warn_ts) >= warn_interval_s:
+            suppressed = int(_mcp_probe_state["suppressed"])
+            _mcp_probe_state["suppressed"] = 0
+            _mcp_probe_state["last_warn_ts"] = now
+            if is_local:
+                logger.warning(
+                    "收到本地 HTTP MCP 探测 %s %s（已返回 404，累计 %d 次，此前已折叠 %d 次）。"
+                    "Gemini Enterprise Bridge 仅提供 OpenAI 兼容网关（/v1/*），不提供 HTTP /mcp 服务"
+                    "（内置 imagegen_mcp.py 为 stdio 模式）。这通常是本机端口 %d 冲突"
+                    "（例如其他项目的 .mcp.json 将 HTTP MCP 指向了 http://127.0.0.1:%d/mcp）；"
+                    "请修改对方 MCP 服务端口，或在 .env 中调整 BRIDGE_PORT。",
+                    http_request.method,
+                    http_request.url.path,
+                    total_hits,
+                    suppressed,
+                    cfg.port,
+                    cfg.port,
+                )
+            else:
+                logger.warning(
+                    "收到外部 HTTP MCP 探测 %s %s（已返回 404，累计 %d 次，此前已折叠 %d 次）。"
+                    "Gemini Enterprise Bridge 不提供 HTTP /mcp 端点。",
+                    http_request.method,
+                    http_request.url.path,
+                    total_hits,
+                    suppressed,
+                )
+        else:
+            _mcp_probe_state["suppressed"] += 1
+
+        headers = {"X-Gemini-Bridge-Hint": "not-an-http-mcp-server"}
+        if http_request.method == "HEAD":
+            return Response(status_code=404, headers=headers)
+        if is_local:
+            message = (
+                f"Gemini Enterprise Bridge on 127.0.0.1:{cfg.port} is an OpenAI-compatible API gateway "
+                f"(/v1/chat/completions, /v1/responses, /v1/models) and does not expose an HTTP /mcp endpoint "
+                f"(imagegen_mcp.py uses stdio). This usually indicates a local port {cfg.port} conflict with "
+                f"another MCP server (for example a project .mcp.json pointing to http://127.0.0.1:{cfg.port}/mcp). "
+                f"Move the conflicting MCP server to another port or change BRIDGE_PORT in .env."
+            )
+        else:
+            message = "HTTP /mcp endpoint is not supported by Gemini Enterprise Bridge."
+        return _openai_error_response(
+            status_code=404,
+            message=message,
+            error_type="invalid_request_error",
+            code="mcp_endpoint_not_supported",
+            headers=headers,
+        )
 
     @app.get("/status", response_class=HTMLResponse, include_in_schema=False)
     async def public_status_page() -> HTMLResponse:

@@ -2854,3 +2854,58 @@ def test_gemini_4_hydrogen_and_future_model_auto_adaptation(tmp_path: Path) -> N
             st = client.get("/api/status").json()
             assert "gemini-5-xenon" in st["available_models"]
             assert "5 Xenon" in st["discovered_models"]
+
+
+def test_http_mcp_probe_returns_404_with_port_conflict_hint_and_rate_limited_warning(
+    tmp_path: Path,
+) -> None:
+    """Verify /mcp probes stay 404 with actionable local port-conflict diagnostics and folded warnings."""
+    app = create_app(_make_test_settings(port=8000, generated_dir=str(tmp_path / "gen")))
+
+    with TestClient(app) as client:
+        before_count = len(client.get("/api/logs", params={"limit": 500}).json()["server_logs"])
+
+        r1 = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "server/discover"})
+        assert r1.status_code == 404
+        assert "www-authenticate" not in {k.lower() for k in r1.headers.keys()}
+        assert r1.headers.get("x-gemini-bridge-hint") == "not-an-http-mcp-server"
+        body1 = r1.json()
+        assert body1["error"]["code"] == "mcp_endpoint_not_supported"
+        assert "8000" in body1["detail"]
+        assert "BRIDGE_PORT" in body1["detail"]
+
+        # Subsequent burst probes (trailing slash + HEAD + repeat POST) stay 404 and do not spam WARNING logs
+        r2 = client.post("/mcp/", json={"jsonrpc": "2.0", "id": 2, "method": "initialize"})
+        assert r2.status_code == 404
+        assert r2.json()["error"]["code"] == "mcp_endpoint_not_supported"
+
+        r_head = client.head("/mcp")
+        assert r_head.status_code == 404
+        assert r_head.content == b""
+        assert r_head.headers.get("x-gemini-bridge-hint") == "not-an-http-mcp-server"
+
+        r3 = client.post("/mcp", json={"jsonrpc": "2.0", "id": 3, "method": "initialize"})
+        assert r3.status_code == 404
+
+        # Non-local forwarded probes return 404 without exposing internal local port or .env details
+        r_ext = client.post(
+            "/mcp",
+            headers={"X-Forwarded-For": "203.0.113.9"},
+            json={"jsonrpc": "2.0", "id": 4, "method": "initialize"},
+        )
+        assert r_ext.status_code == 404
+        ext_body = r_ext.json()
+        assert ext_body["error"]["code"] == "mcp_endpoint_not_supported"
+        assert "BRIDGE_PORT" not in ext_body["detail"]
+        assert "8000" not in ext_body["detail"]
+
+        after_logs = client.get("/api/logs", params={"limit": 500}).json()["server_logs"][before_count:]
+
+    warn_records = [
+        entry for entry in after_logs
+        if entry.get("logger") == "gemini_bridge.server" and entry.get("level") == "WARNING"
+    ]
+    assert len(warn_records) == 1, f"Expected exactly 1 rate-limited warning, got {len(warn_records)}: {warn_records}"
+    assert "端口 8000 冲突" in warn_records[0]["message"]
+    assert not any("HTTP <- POST /mcp status=404" in entry.get("message", "") for entry in warn_records)
+

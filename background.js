@@ -1238,9 +1238,9 @@ const swReplyReassembly = new Map();
 function getExtensionVersion() {
   try {
     const mf = chrome.runtime?.getManifest?.();
-    return mf && mf.version ? String(mf.version) : "1.5.4";
+    return mf && mf.version ? String(mf.version) : "1.5.5";
   } catch (_) {
-    return "1.5.4";
+    return "1.5.5";
   }
 }
 
